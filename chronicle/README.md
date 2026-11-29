@@ -47,10 +47,12 @@ the session wakes with those records, not just the summary.
    resumes after its last recorded entry, or after the latest of its last 200 recorded entries still on the line (the
    app drops some of its own notices when it moves a chat to a new file). Its subprocesses start hidden, so no
    console windows open.
-5. **`now.md`** is rebuilt after every record, within `budget_tokens`:
-   - the most recent records in full (up to `full_tokens`);
-   - earlier records of the last `days` as their user messages and acts (verbatim);
-   - an index of every record.
+5. **`now.md`** is rebuilt after every record, within `budget_tokens` real tokens (counted at 2.85 characters per
+   token, measured against the API), with no time window:
+   - if every record fits, all of them load in full;
+   - otherwise the most recent load in full (up to `full_tokens`), older ones as their user messages and acts
+     (verbatim; a lab-log record as its entry headings), newest first, until the budget is spent;
+   - an index of every record, which counts toward the budget.
    It reaches the session in one of two ways:
    - `inject: "import"`: the project's CLAUDE.md has `@docs/chronicle/now.md`. It is re-read on every compaction and
      start, so it can't be skipped.
