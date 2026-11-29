@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """chronicle: a separate model's full-fidelity record of a long Claude Code session, part by part.
 
-While the session works, every ~chunk_tokens of new transcript starts a background recording: the new part (every
-message, tool call and result, every image; not the thinking) goes to a separate summarizer (claude -p, Opus 5.5,
-xhigh effort) in records of part_tokens each. User messages, the assistant's messages to the user and written acts are
-inserted verbatim by this program, never by the model. Before each compaction everything not yet recorded is recorded
-and the compaction waits for it; if the record cannot be completed (any failure, or precompact_timeout), the
-compaction is blocked. Nothing is retried or repaired silently. docs/chronicle/now.md is rebuilt after every record.
+At each compaction (the PreCompact hook) everything not yet recorded (every message, tool call and result, every
+image; not the thinking) goes to a separate summarizer (claude -p, Opus 5.5, xhigh effort) in records of at most
+part_tokens each, one or two calls, and the compaction waits for it; if the record cannot be completed (any failure,
+or precompact_timeout), the compaction is blocked. User messages, the assistant's messages to the user and written
+acts are inserted verbatim by this program, never by the model. Nothing is retried or repaired silently.
+docs/chronicle/now.md is rebuilt after every record; after a compaction the SessionStart hook points the session to it.
 
 Commands:
-  chronicle.py hook                      (Claude Code hooks: PostToolUse, UserPromptSubmit, Stop, PreCompact, SessionStart)
+  chronicle.py hook                      (Claude Code hooks: PreCompact and SessionStart)
   chronicle.py record TRANSCRIPT [--final] [--start-segments N] [--from ISO_TIME] [--effort LEVEL]
   chronicle.py rebuild PROJECT_DIR       (rewrite now.md from the records)
   chronicle.py import-log PROJECT_DIR LOG.md [--dry]   (an old lab log's entries before the first transcript record,
@@ -23,11 +23,9 @@ import base64, datetime, glob, json, os, re, shutil, struct, subprocess, sys, te
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULTS = {
     "title_match": "",            # record only sessions whose title contains this (case-insensitive); "" = any
-    "min_context": 150000,        # ...and only once their context has grown past this many tokens
-    "chunk_tokens": 500000,       # context growth (API tokens) that starts a background recording: about 2 per 1M
-    "part_tokens": 700000,        # most transcript tokens per record, one summarizer call: real tokens run up to ~15%
-                                  # above this estimate and the summarizer's window is 1M, so a recording (which comes
-                                  # every ~500k) is one call
+    "part_tokens": 700000,        # most transcript tokens per record (one summarizer call): real tokens run up to ~15%
+                                  # above this estimate and the summarizer's window is 1M, so a compaction's stretch
+                                  # (up to ~1M) is recorded in one or two calls
     "words_per_1k": 5,            # the summarizer's own words per 1k transcript tokens (a target, not a limit), beside
                                   # the verbatim messages, replies and acts: about 5k words (7k tokens) per 1M, so a
                                   # 1M stretch comes to roughly 15-20k tokens with them
@@ -50,6 +48,9 @@ SKIP_ATTACH = {"output_style", "deferred_tools_record", "deferred_tools_delta", 
                "credential_org", "remote_session_change", "silent_turn_reminder", "todo_reminder", "mode"}
 CHARS_PER_TOKEN = 3.3
 MAX_PARTS = [10 ** 9]  # record at most this many parts in one run (--max-parts)
+# the recorder runs without a console (DETACHED_PROCESS): every console program it starts would open a window of its
+# own, flashing on screen, unless started with CREATE_NO_WINDOW
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 OVERRIDE = {}  # config values given on the command line for one run (record --effort)
 
 
@@ -103,14 +104,6 @@ class Project:
     def save(self, st):
         write_json(self.state_path, st)
 
-    # the hooks keep their own state (scan offsets, context sizes); only the recorder writes state.json. Every
-    # read-modify-write of hook.json happens under hook_lock: hooks run in parallel (one per parallel tool call)
-    def load_hook(self):
-        return read_json(os.path.join(self.st_dir, "hook.json"), lambda: {"files": {}})
-
-    def save_hook(self, hs):
-        write_json(os.path.join(self.st_dir, "hook.json"), hs)
-
 
 def replace_file(tmp, path):
     """os.replace, waiting out the moment another process has the target open (Windows refuses the swap then)."""
@@ -147,38 +140,6 @@ def write_json(path, obj):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=1)
     replace_file(tmp, path)
-
-
-class hook_lock:
-    """Serializes the hooks' read-modify-write of hook.json (a lock file; one left by a killed hook expires)."""
-
-    def __init__(self, pj):
-        self.path = os.path.join(pj.st_dir, "hook.lock")
-
-    def __enter__(self):
-        end = time.time() + 20
-        while True:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
-                return self
-            except (FileExistsError, PermissionError):
-                try:
-                    if time.time() - os.path.getmtime(self.path) > 30:
-                        os.remove(self.path)
-                        continue
-                except OSError:
-                    pass
-                if time.time() > end:
-                    raise RuntimeError("the hooks' state stayed locked for 20 s")
-                time.sleep(0.01)
-
-    def __exit__(self, *exc):
-        try:
-            os.remove(self.path)
-        except OSError:
-            pass
 
 
 def pid_alive(pid):
@@ -586,7 +547,7 @@ def summarize(pj, blocks, tag):
     t0 = time.time()
     try:
         r = subprocess.run(args, input=msg + "\n", capture_output=True, text=True, encoding="utf-8",
-                           env=env, cwd=work, timeout=3600)
+                           env=env, cwd=work, timeout=3600, creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired:
         raise RuntimeError("the summarizer did not finish within an hour")
     res = None
@@ -846,7 +807,8 @@ def write_part(pj, st, items, part, title):
     blocks = build_content(raw_items, raw_labels, ctx, info, seen, fresh, budget)
     name = "sessions/" + local(ts0, "%Y-%m-%d_%H%M") + ".md"
     k = 2
-    while os.path.exists(os.path.join(pj.rec_dir, name)):
+    known = {r["file"] for r in recs}
+    while name in known:
         name = "sessions/" + local(ts0, "%Y-%m-%d_%H%M") + f"-{k}.md"
         k += 1
     n_dedup = sum(1 for b in blocks if b["type"] == "text" for _ in re.finditer("byte-identical to one already recorded", b["text"]))
@@ -1001,6 +963,11 @@ def rebuild(pj):
     return len(text)
 
 
+LOG_HEAD = re.compile(r"^## (\d{4}-\d{2}-\d{2})(?:, (\d{1,2}):(\d{2}))?")
+LOG_WAKE = re.compile(r"^## [\d-]+, \d{1,2}:\d{2}: A(?: \(|:| and B)")
+LOG_PART = {"later": (12, 0), "evening": (18, 0), "night": (22, 0)}
+
+
 def log_entries(text):
     """Split a lab log into (heading datetime local, raw text) entries, byte for byte. The text before the first
     heading goes with the first entry; a heading without a clock time takes its date's part of day or the time of the
@@ -1102,73 +1069,39 @@ def import_log(root, log_path, dry=False):
 
 
 # ---------------------------------------------------------------- hooks
-def tracked(pj, st, transcript):
-    """Whether this session is one the project records (title match, or size)."""
-    f = st.setdefault("files", {}).setdefault(transcript, {})
-    if "title" not in f:
-        title = None
-        try:
-            size = os.path.getsize(transcript)
-            with open(transcript, "rb") as fh:
-                fh.seek(max(0, size - 8_000_000))
-                for raw in fh:
-                    if b'"custom-title"' in raw[:200]:
-                        try:
-                            title = json.loads(raw).get("customTitle")
-                        except Exception:
-                            pass
-        except OSError:
-            pass
-        f["title"] = title
-    want = (pj.cfg.get("title_match") or "").lower()
-    if want:
-        return want in (f.get("title") or "").lower()
-    return st.get("ctx", 0) >= pj.cfg["min_context"] or bool(st.get("has_records"))
-
-
-def scan_context(hs, transcript):
-    """The chat's latest context size (input + cache tokens of the newest assistant message), read incrementally from
-    the bytes added to the transcript since the last scan; None when no new assistant message has a usage."""
-    f = hs["files"][transcript]
+def title_of(transcript):
+    """The session's title: the last custom-title entry near the end of its transcript."""
+    title = None
     size = os.path.getsize(transcript)
-    off = f.get("scan")
-    if off is None or off > size:  # a file seen for the first time (or rewritten): its past is not new
-        off = max(0, size - 2_000_000)
     with open(transcript, "rb") as fh:
-        fh.seek(off)
-        data = fh.read(size - off)
-    end = data.rfind(b"\n") + 1
-    ctx = None
-    for raw in data[:end].split(b"\n"):
-        if b'"usage"' not in raw or b'"type":"assistant"' not in raw or b'"isSidechain":true' in raw[:300]:
-            continue
-        try:
-            d = json.loads(raw)
-        except Exception:
-            continue
-        u = (d.get("message") or {}).get("usage") if d.get("type") == "assistant" else None
-        if u and str((d.get("message") or {}).get("model", "")).startswith("claude"):
-            # a message that used the advisor tool sums several model calls (the chat's passes and the advisor's) in
-            # its usage; the chat's context is its last pass
-            passes = [i for i in u.get("iterations") or [] if i.get("type") == "message"]
-            u = passes[-1] if passes else u
-            ctx = u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
-    f["scan"] = off + end
-    return ctx
+        fh.seek(max(0, size - 8_000_000))
+        for raw in fh:
+            if b'"custom-title"' in raw[:200]:
+                try:
+                    title = json.loads(raw).get("customTitle") or title
+                except Exception:
+                    pass
+    return title
 
 
-GROWTH = ("PostToolUse", "UserPromptSubmit", "Stop", "SubagentStop")
+def tracked(pj, transcript):
+    """Whether this session is one the project records (its title contains title_match; any session if empty)."""
+    want = (pj.cfg.get("title_match") or "").lower()
+    return not want or want in (title_of(transcript) or "").lower()
 
 
 def hook():
-    """Claude Code hooks. PreCompact lets the compaction go ahead only once every part of the session up to it is
-    recorded; otherwise it blocks it (exit 2, the reason on stderr). Any other failure is shown to the user."""
+    """Claude Code hooks: PreCompact and SessionStart (other events are ignored). PreCompact lets the compaction go
+    ahead only once every part of the session up to it is recorded; otherwise it blocks it (exit 2, the reason on
+    stderr). Nothing else in the session runs the recorder."""
     raw = sys.stdin.buffer.read()
     try:
         inp = json.loads(raw.decode("utf-8") or "{}")
     except Exception as ex:
         return hook_error("PreCompact" if b"PreCompact" in raw else "", f"the hook's input could not be read: {ex}")
     ev = inp.get("hook_event_name", "")
+    if ev not in ("PreCompact", "SessionStart"):
+        return 0
     try:
         return _hook(inp, ev)
     except Exception as ex:
@@ -1186,7 +1119,7 @@ def resumed_from():
                 out = subprocess.run(["powershell", "-NoProfile", "-Command",
                                       f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; "
                                       f"\"$($p.ParentProcessId)`t$($p.CommandLine)\""],
-                                     capture_output=True, text=True, timeout=20).stdout.strip()
+                                     capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW).stdout.strip()
                 ppid, _, cmd = out.partition("\t")
             else:
                 ppid = open(f"/proc/{pid}/stat").read().split(")")[-1].split()[1]
@@ -1212,7 +1145,8 @@ def previous_transcript(sid, folder):
     base = os.path.join(os.environ.get("APPDATA", ""), "Claude", "claude-code-sessions")
     for rec in glob.glob(os.path.join(base, "*", "*", "local_*.json")):
         try:
-            d = json.load(open(rec, encoding="utf-8"))
+            with open(rec, encoding="utf-8") as f:
+                d = json.load(f)
         except Exception:
             continue
         if d.get("cliSessionId") != sid:
@@ -1250,42 +1184,8 @@ def _hook(inp, ev):
         if ev == "PreCompact":
             raise RuntimeError(f"the session's transcript ({transcript or 'none given'}) cannot be read")
         return 0
-    st = pj.load()  # recorder state: read only here
-    out = None
-    with hook_lock(pj):
-        hs = pj.load_hook()
-        hs.setdefault("files", {}).setdefault(transcript, {})
-        hs["has_records"] = bool(st.get("records"))
-        hs.pop("notes", None)  # an earlier design's keys
-        hs.pop("pending", None)
-        for f in hs["files"].values():
-            f.pop("pending", None)
-            f.pop("ctx", None)
-        if ev in GROWTH:
-            ctx = scan_context(hs, transcript)
-            if ctx is not None:
-                hs["ctx"] = ctx
-        if not tracked(pj, hs, transcript):
-            pj.save_hook(hs)
-            return 0
-        if ev in GROWTH:
-            # a recording starts each time the chat's context has grown chunk_tokens since the last one started (or
-            # since the compaction); it records everything not yet recorded
-            grown = hs.get("ctx", 0) - hs.get("base", 0)
-            if grown >= pj.cfg["chunk_tokens"] and not os.path.exists(pj.lock_path):
-                p = spawn(["record", transcript, "--project", pj.root], pj)
-                pj.log(f"hook {ev}: the context grew {grown} tokens to {hs['ctx']}; started recorder pid {p.pid}")
-                hs["base"] = hs["ctx"]
-            # a failed recording is shown to the user once; it stays in the state until a recording succeeds
-            fl = st.get("failure")
-            if fl and hs.get("failure_shown") != fl.get("at"):
-                hs["failure_shown"] = fl.get("at")
-                out = {"systemMessage": f"Chronicle: a recording failed at {local(fl.get('at', ''))}: "
-                                        f"{fl.get('error', '')[:600]} (log: {pj.cfg['state_dir']}/log.txt). The next "
-                                        f"compaction goes ahead only if everything up to it can be recorded then."}
-        elif ev == "PreCompact":
-            hs["base"] = 0  # the context starts over after the compaction
-        pj.save_hook(hs)
+    if not tracked(pj, transcript):
+        return 0
     if ev == "PreCompact":
         limit = pj.cfg["precompact_timeout"]
         t_end = time.time() + limit
@@ -1307,26 +1207,26 @@ def _hook(inp, ev):
         pj.log("PreCompact: blocked the compaction: " + msg[:1500])
         sys.stderr.write("Chronicle blocked this compaction: " + msg[:3000])
         return 2
-    if ev == "SessionStart" and inp.get("source") in ("compact", "clear"):
-        # only when the context was just emptied: a resumed session (the app restarting it) still holds everything, and
-        # being told to reread now.md there doubles it in the context
-        recs = st.get("records", [])
-        if recs and pj.cfg.get("inject") == "images":
-            now = os.path.join(pj.rec_dir, "now.md").replace("\\", "/")
-            msg = (f"CHRONICLE, your memory of this session before this point: records written by a separate model from "
-                   f"the complete transcript (user messages verbatim), up to {local(recs[-1]['end'])}; fuller than the "
-                   f"compaction summary. Before anything else, read ALL of {pj.cfg['records_dir']}/now.md with textimg: "
-                   f"run `{pj.cfg['textimg'].replace(chr(92), '/')} {now} --max-pages 60` and open every PAGE it prints "
-                   f"with the Read tool, in one parallel call. For an exact quote or number, Grep {pj.cfg['records_dir']}/ "
-                   f"(the same records as text).")
-            out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}
-        elif recs:
-            msg = (f"Chronicle: {pj.cfg['records_dir']}/now.md, loaded through CLAUDE.md, holds this session's own records "
-                   f"(written from the complete transcript) up to {local(recs[-1]['end'])}: your memory of the work before "
-                   f"this point, fuller than the compaction summary.")
-            out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}
-    if out:
-        sys.stdout.write(json.dumps(out))
+    # SessionStart: only when the context was just emptied. A resumed session (the app restarting it) still holds
+    # everything, and being told to reread now.md there doubles it in the context
+    if inp.get("source") not in ("compact", "clear"):
+        return 0
+    recs = pj.load().get("records", [])
+    if not recs:
+        return 0
+    if pj.cfg.get("inject") == "images":
+        now = os.path.join(pj.rec_dir, "now.md").replace("\\", "/")
+        msg = (f"CHRONICLE, your memory of this session before this point: records written by a separate model from "
+               f"the complete transcript (user messages verbatim), up to {local(recs[-1]['end'])}; fuller than the "
+               f"compaction summary. Before anything else, read ALL of {pj.cfg['records_dir']}/now.md with textimg: "
+               f"run `{pj.cfg['textimg'].replace(chr(92), '/')} {now} --max-pages 60` and open every PAGE it prints "
+               f"with the Read tool, in one parallel call. For an exact quote or number, Grep {pj.cfg['records_dir']}/ "
+               f"(the same records as text).")
+    else:
+        msg = (f"Chronicle: {pj.cfg['records_dir']}/now.md, loaded through CLAUDE.md, holds this session's own records "
+               f"(written from the complete transcript) up to {local(recs[-1]['end'])}: your memory of the work before "
+               f"this point, fuller than the compaction summary.")
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}))
     return 0
 
 
@@ -1337,9 +1237,6 @@ def status(root):
     print(f"project {root}; records {len(st.get('records', []))}; last entry {st.get('last_uuid')}")
     for r in st.get("records", [])[-10:]:
         print(f"  {r['file']}  {local(r['start'])} -> {local(r['end'])}  in ~{r['tokens_in'] // 1000}k  out {r['chars'] // 1000}k chars")
-    hs = pj.load_hook()
-    print(f"  context {hs.get('ctx')} tokens; {hs.get('base', 0)} at the last recording's start (or the compaction); "
-          f"the next starts at {hs.get('base', 0) + pj.cfg['chunk_tokens']}")
     if os.path.exists(pj.lock_path):
         print("  recorder running:", open(pj.lock_path).read())
     if st.get("failure"):

@@ -5,19 +5,16 @@ transcript.**
 
 Claude Code's own compaction re-summarizes everything, including its previous summary, into a single ~25k-character
 summary written by the working model. Detail fades with each compaction, and the session starts working in loops.
-chronicle records the session part by part, at full fidelity, as it goes. After a compaction the session wakes with
-those records, not just the summary.
+chronicle records the session at each compaction, from the raw transcript, before the compaction runs. After it,
+the session wakes with those records, not just the summary.
 
 ## How it works
 
-1. **While the session works.** A `PostToolUse` / `UserPromptSubmit` / `Stop` hook reads the chat's context size from
-   the API usage in the transcript, reading only the bytes added since the last check, so it takes milliseconds. It
-   carries over when the desktop app moves the chat to a new transcript file. Each time the context has grown
-   `chunk_tokens` (default 500k) since the last recording started (or since the compaction), the hook starts a
-   detached recorder, which records everything not yet recorded: about two summarizer calls per 1M. A record holds at
-   most `part_tokens` (default 700k) of transcript, so a recording is one call; a whole 1M can't be, because the
-   summarizer's window is 1M too and real token counts run up to 15% above the estimate. The hooks' state is updated
-   under a lock, since parallel tool calls fire hooks at once.
+1. **At each compaction**, the `PreCompact` hook records everything not yet recorded, and the compaction waits for
+   it. A record holds at most `part_tokens` (default 700k) of transcript, so a compaction's stretch (up to about 1M) is
+   one or two summarizer calls, about 3–8 minutes. A whole 1M can't be one call: the summarizer's window is 1M too,
+   and real token counts run up to 15% above the estimate. Nothing runs while the session works: only the
+   `PreCompact` and `SessionStart` hooks exist, and they keep no shared state.
 2. **The recorder** walks the session's main line, following compaction boundaries, from the last recorded entry. It
    renders the new part in order and sends it in one call to `claude -p --model claude-opus-5-5 --effort xhigh`:
    - every user message, message to the user, tool call with its full input, and tool result with full text and every image;
@@ -35,17 +32,21 @@ those records, not just the summary.
    texts, a 1M stretch comes to roughly 15–20k tokens. A part with nothing to record (only `/compact` commands, the app's
    "No response requested." and harness events) gets no record and no summarizer call. A record whose placeholders are missing, repeated, unknown or out of order is
    rejected, never repaired.
-4. **Before a compaction**, the `PreCompact` hook records everything not yet recorded, and the compaction waits for
-   it. If the record can't be completed, the hook exits with code 2, which blocks the compaction, and Claude Code
-   shows the reason. That happens when:
+4. **A compaction never goes ahead unrecorded.** If the record can't be completed, the `PreCompact` hook exits with
+   code 2, which blocks the compaction, and Claude Code shows the reason. That happens when:
    - the summarizer fails: an error, a refusal, output cut at the token cap, or no answer within an hour;
    - the record is malformed (see above);
    - the last recorded entry is no longer on the transcript's line (rewound or edited). Where to go on is not guessed:
      the message gives the command, `record TRANSCRIPT --final --project DIR --from <time>`;
    - `precompact_timeout` (default 55 min) passes. The recorder keeps running, and the next `/compact` waits for it.
    The PreCompact hook's own timeout in settings must be longer than `precompact_timeout`, because a hook that times
-   out lets the compaction run. Nothing is retried or repaired silently. A recording that fails in the background is
-   shown to the user once, and the next compaction goes ahead only if everything up to it can be recorded then.
+   out lets the compaction run. Nothing is retried or repaired silently. A compaction that is canceled ends the
+   recording with it; nothing partial is kept, and the next compaction records that stretch.
+   The desktop app runs a continued chat under a new session id and writes its transcript only after the hooks run;
+   the hook then reads the transcript the Claude Code process was started to resume (`--resume ID`). The recorder
+   resumes after its last recorded entry, or after the latest of its last 200 recorded entries still on the line (the
+   app drops some of its own notices when it moves a chat to a new file). Its subprocesses start hidden, so no
+   console windows open.
 5. **`now.md`** is rebuilt after every record, within `budget_tokens`:
    - the most recent records in full (up to `full_tokens`);
    - earlier records of the last `days` as their user messages and acts (verbatim);
@@ -98,9 +99,6 @@ The mind project's docs/log.md (1,811 entries) became 74 such records, plus 4 in
 
 ```json
 "hooks": {
-  "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python /path/to/claude-code-tools/chronicle/chronicle.py hook", "timeout": 30}]}],
-  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python /path/to/claude-code-tools/chronicle/chronicle.py hook", "timeout": 30}]}],
-  "Stop": [{"hooks": [{"type": "command", "command": "python /path/to/claude-code-tools/chronicle/chronicle.py hook", "timeout": 30}]}],
   "PreCompact": [{"hooks": [{"type": "command", "command": "python /path/to/claude-code-tools/chronicle/chronicle.py hook", "timeout": 3600}]}],
   "SessionStart": [{"hooks": [{"type": "command", "command": "python /path/to/claude-code-tools/chronicle/chronicle.py hook", "timeout": 60}]}]
 }
@@ -109,8 +107,8 @@ The mind project's docs/log.md (1,811 entries) became 74 such records, plus 4 in
 - **Backfill**, run from the project: `python chronicle.py record TRANSCRIPT --final --start-segments N --project .`
   records the last N segments in order.
 - **Status**: `python chronicle.py status PROJECT`.
-- **Logs**: `log.txt` and `job.log` in `state_dir` (default `docs/chronicle/.tool/`). State there too: `state.json`
-  (recorder) and `hook.json` (hooks). Keep it out of git.
+- **Logs**: `log.txt` and `job.log` in `state_dir` (default `docs/chronicle/.tool/`), with the recorder's
+  `state.json`. Keep it out of git.
 
 ## Limits found in testing
 
