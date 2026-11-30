@@ -4,7 +4,8 @@
 At each compaction (the PreCompact hook) everything not yet recorded (every message, tool call and result, every
 image; not the thinking) goes to a separate summarizer (claude -p, Opus 5.5, xhigh effort) in records of at most
 part_tokens each, one or two calls, and the compaction waits for it; if the record cannot be completed (any failure,
-or precompact_timeout), the compaction is blocked. User messages, the assistant's messages to the user and written
+or precompact_timeout), the compaction is blocked. User messages, the assistant's reports to the user (what it said
+when it stopped; a line said on the way to a tool call is a progress note, given to the summarizer as raw) and written
 acts are inserted verbatim by this program, never by the model. Nothing is retried or repaired silently.
 docs/chronicle/now.md is rebuilt after every record; after a compaction the SessionStart hook points the session to it.
 
@@ -12,6 +13,9 @@ Commands:
   chronicle.py hook                      (Claude Code hooks: PreCompact and SessionStart)
   chronicle.py record TRANSCRIPT [--final] [--start-segments N] [--from ISO_TIME] [--effort LEVEL]
   chronicle.py rebuild PROJECT_DIR       (rewrite now.md from the records)
+  chronicle.py rerecord PROJECT_DIR TRANSCRIPTS_DIR [--only FILE ...] [--effort LEVEL]
+                                         (write existing transcript records again, in place, from the same entries:
+                                         after a change to the recorder or its prompt)
   chronicle.py import-log PROJECT_DIR LOG.md [--dry]   (an old lab log's entries before the first transcript record,
                                          copied verbatim as records, one per stretch between wakings and per day)
   chronicle.py status PROJECT_DIR
@@ -26,7 +30,7 @@ DEFAULTS = {
     "part_tokens": 700000,        # most transcript tokens per record (one summarizer call): real tokens run up to ~15%
                                   # above this estimate and the summarizer's window is 1M, so a compaction's stretch
                                   # (up to ~1M) is recorded in one or two calls
-    "words_per_1k": 5,            # the summarizer's own words per 1k transcript tokens (a target, not a limit), beside
+    "words_per_1k": 6,            # the summarizer's own words per 1k transcript tokens (a target, not a limit), beside
                                   # the verbatim messages, replies and acts: about 5k words (7k tokens) per 1M, so a
                                   # 1M stretch comes to roughly 15-20k tokens with them
     "model": "claude-opus-5-5",
@@ -38,6 +42,10 @@ DEFAULTS = {
                                   # below the PreCompact hook's own timeout (a hook that times out lets compaction run)
     "records_dir": "docs/chronicle",
     "state_dir": "docs/chronicle/.tool",
+    "acts_dir": "",               # where the project's act script saves each written act whole ("" = state_dir/acts)
+    "progress_chars": 600,        # a text said on the way to a tool call is a progress note below this length; at or
+                                  # above it, it is a report to the user and stays verbatim (measured: 429 such texts
+                                  # under 300 characters, 7 over 1,300, none between)
     "claude": "",                 # path of the claude CLI ("" = from PATH)
     "inject": "import",           # import: CLAUDE.md imports now.md as text; images: the session reads now.md through textimg
     "textimg": os.path.join(os.path.dirname(HERE), "textimg", "textimg.exe" if os.name == "nt" else "textimg"),  # the repo's build
@@ -50,6 +58,8 @@ CHARS_PER_TOKEN = 3.3
 # budget_tokens are real tokens
 NOW_CHARS_PER_TOKEN = 2.85
 MAX_PARTS = [10 ** 9]  # record at most this many parts in one run (--max-parts)
+ACTS = {"dir": None, "used": set()}  # the saved acts' folder and the files already placed in this run
+PROGRESS = [600]  # progress_chars of the project being recorded
 # the recorder runs without a console (DETACHED_PROCESS): every console program it starts would open a window of its
 # own, flashing on screen, unless started with CREATE_NO_WINDOW
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -300,6 +310,36 @@ def strip_tags(s):
     return re.sub(r"</?(local-command-stdout|local-command-stderr|command-message|command-name|command-args)>", "", s).strip()
 
 
+def saved_act(ts, printed):
+    """The act an act-script call wrote, from the file the script saved (named by its stamp, YYYY-MM-DD_HHMM_L.md; a
+    second one of the same minute and letter ends -2), or None. A call wrote an act only if its printout shows the
+    act's first line ("ACT <stamp> <letter>") or its last ("END ACT"): a session often cuts that printout for the
+    screen (| tail -3), so the printout alone cannot be trusted to hold the act whole. The file is the one the first
+    line names, else the one stamped nearest the result's own time (the script stamps by the clock)."""
+    d = ACTS["dir"]
+    if not d or not os.path.isdir(d):
+        return None
+    m = re.search(r"^ACT (\d{4}-\d\d-\d\d), (\d\d):(\d\d) ([A-Z])\s*$", printed, re.M)
+    if m:
+        stems = [f"{m.group(1)}_{m.group(2)}{m.group(3)}_{m.group(4)}"]
+    elif re.search(r"^END ACT\s*$", printed, re.M):
+        try:
+            t = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+        except Exception:
+            return None
+        stems = [(t - datetime.timedelta(minutes=k)).strftime("%Y-%m-%d_%H%M_") for k in (0, 1, 2)]
+    else:
+        return None
+    names = sorted(os.listdir(d))
+    for stem in stems:
+        for name in names:
+            if name.startswith(stem) and name.endswith(".md") and name not in ACTS["used"]:
+                ACTS["used"].add(name)
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    return f.read().strip("\n")
+    return None
+
+
 def items_of(e, calls):
     """Render one transcript entry into items: (kind, ts, payload). kinds: user, other, reply, thinking, call,
     result, event, summary, boundary."""
@@ -357,18 +397,30 @@ def items_of(e, calls):
                     continue
                 cc = x.get("content")
                 parts = [cc] if isinstance(cc, str) else [y for y in (cc or []) if isinstance(y, dict)]
-                # a written act (bench/act.sh prints it between "ACT" and "END ACT") is kept verbatim, like a user message
-                if "act.sh" in calls.get("_cmd", {}).get(x.get("tool_use_id"), ""):
+                # a written act is kept verbatim, like a user message: from the file the act script saved (whole,
+                # whatever the command did to its printout), else from a printout between "ACT" and "END ACT". The
+                # result is known by its command or, where the app dropped the call's entry when it moved the chat
+                # to a new transcript file (seen: 2026-11-29), by the act's own first or last line in the printout
+                joined = "\n".join(y if isinstance(y, str) else y.get("text", "") for y in parts
+                                   if isinstance(y, str) or y.get("type") == "text")
+                if ("act.sh" in calls.get("_cmd", {}).get(x.get("tool_use_id"), "")
+                        or re.search(r"^(?:ACT \d{4}-\d\d-\d\d, \d\d:\d\d [A-Z]|END ACT)\s*$", joined, re.M)):
+                    saved = saved_act(ts, joined)
                     rest = []
                     for y in parts:
                         t = y if isinstance(y, str) else (y.get("text", "") if y.get("type") == "text" else None)
                         if t is None:
                             rest.append(y)
                             continue
-                        for m in re.finditer(r"^ACT [^\n]*\n(.*?)\nEND ACT$", t, re.S | re.M):
-                            out.append(("act", ts, m.group(1).strip("\n")))
+                        if saved is None:
+                            for m in re.finditer(r"^ACT [^\n]*\n(.*?)\nEND ACT$", t, re.S | re.M):
+                                out.append(("act", ts, m.group(1).strip("\n")))
                         t = re.sub(r"^ACT [^\n]*\n.*?\nEND ACT$", "[the act, kept verbatim above]", t, flags=re.S | re.M)
                         rest.append(t)
+                    if saved is not None:
+                        out.append(("act", ts, saved))
+                        rest.append("[the act this command wrote is kept verbatim above; lines of it printed here are "
+                                    "pieces of that same text]")
                     parts = rest
                 out.append(("result", ts, {"id": calls.get(x.get("tool_use_id"), "?"), "error": bool(x.get("is_error")), "parts": parts}))
             return out
@@ -396,10 +448,20 @@ def items_of(e, calls):
         elif s or imgs:
             out.append(("user", ts, {"text": txt, "images": imgs} if imgs else txt))
     elif t == "assistant":
-        for b in (e.get("message") or {}).get("content") or []:
+        msg = e.get("message") or {}
+        for b in msg.get("content") or []:
             k = b.get("type")
             if k == "text" and b.get("text", "").strip():
-                out.append(("reply", ts, b["text"]))
+                if e.get("isApiErrorMessage") or msg.get("model") == "<synthetic>":
+                    # the app's own line in the assistant's place (a usage limit, "Prompt is too long"): not its words
+                    out.append(("event", ts, "the app, in the assistant's place: " + b["text"].strip()[:1000]))
+                elif msg.get("stop_reason") == "tool_use" and len(b["text"]) < PROGRESS[0]:
+                    # said on the way to a tool call ("Now applying the draft"): a progress note, not a report. It
+                    # goes to the summarizer as raw; only what the assistant said when it stopped, or said at length,
+                    # is kept verbatim
+                    out.append(("progress", ts, b["text"]))
+                else:
+                    out.append(("reply", ts, b["text"]))
             elif k == "tool_use":
                 calls["_n"] = calls.get("_n", 0) + 1
                 cid = f"C{calls['_n']}"
@@ -502,6 +564,8 @@ def build_content(items, labels, context_blocks, part_info, seen=None, fresh=Non
             text(f"[{labels[i]} MESSAGE FROM ANOTHER SESSION, not the user {when}]\n{p}\n\n")
         elif k == "reply":
             text(f"[{labels[i]} ASSISTANT TO USER {when}]\n{p}\n\n")
+        elif k == "progress":
+            text(f"[assistant's progress note, said on the way to a tool call; NOT kept verbatim {when}]\n{p}\n\n")
         elif k == "act":
             text(f"[{labels[i]} ACT WRITTEN BY THE ASSISTANT (a C, D, F or H) {when}]\n{p}\n\n")
         elif k == "thinking":
@@ -531,7 +595,7 @@ def build_content(items, labels, context_blocks, part_info, seen=None, fresh=Non
             text(f"[event {when}] {p}\n\n")
     text("END OF RAW." + (f" YOUR BUDGET: about {budget} words of your own text (placeholders do not count)."
                           if budget else "")
-         + " Write the record now, following the format exactly, starting with '## Timeline'.")
+         + " Write the record now, following the format exactly: the 'Title:' line, '## Timeline', '## Carry forward'.")
     return blocks
 
 
@@ -587,6 +651,8 @@ def assemble(raw, items, labels, header):
     i = s.find("## Timeline")
     if i < 0:
         raise RuntimeError("the summarizer's record has no '## Timeline' section")
+    tm = re.search(r"^\**Title:\**\s*(.+)$", s[:i], re.M)
+    title = tm.group(1).strip().strip("*").strip().rstrip(".")[:160] if tm else ""
     s = s[i:]
     seq = [labels[i] for i in range(len(items)) if labels[i]]
     body = {labels[i]: (i, items[i]) for i in range(len(items)) if labels[i]}
@@ -618,7 +684,9 @@ def assemble(raw, items, labels, header):
             out.append(verbatim(m.group(1)))
         else:
             out.append(pat.sub(lambda mm: f"[{mm.group(1)}]", ln))  # a mention inside a sentence stays a reference
-    return header + "\n" + "\n".join(out).rstrip() + "\n"
+    if title:
+        header = header.replace("\n", " · " + title + "\n", 1)
+    return header + "\n" + "\n".join(out).rstrip() + "\n", title
 
 
 # ---------------------------------------------------------------- recording
@@ -657,7 +725,15 @@ def fail_state(pj, err):
     pj.save(st)
 
 
+def set_project(pj):
+    ACTS["dir"] = (os.path.join(pj.root, pj.cfg["acts_dir"]) if pj.cfg.get("acts_dir")
+                   else os.path.join(pj.st_dir, "acts"))
+    ACTS["used"] = set()
+    PROGRESS[0] = int(pj.cfg.get("progress_chars", 600))
+
+
 def _record(pj, transcript, final, start_segments, from_ts=None):
+    set_project(pj)
     st = pj.load()
     idx, order, title = index_file(transcript)
     chain = main_chain(idx, order)
@@ -757,7 +833,39 @@ def _record(pj, transcript, final, start_segments, from_ts=None):
     return 0
 
 
-def write_part(pj, st, items, part, title):
+def place_saved_acts(items):
+    """A saved act stamped inside this part that no command result placed is put in by its stamp, so a written act is
+    never lost: the app can drop an act command's result when it moves the chat to a new transcript file (seen
+    2026-11-29: the act was stamped and committed, and the surviving line of the chat holds neither call nor result)."""
+    d = ACTS["dir"]
+    tss = [ts for _, ts, _ in items if ts]
+    if not d or not os.path.isdir(d) or not tss:
+        return items
+    lo, hi = min(tss), max(tss)
+    out = list(items)
+    utc = datetime.timezone.utc
+    for name in sorted(os.listdir(d)):
+        m = re.match(r"(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)_[A-Z]", name)
+        if not m or not name.endswith(".md") or name in ACTS["used"]:
+            continue
+        t = datetime.datetime(*map(int, m.groups())).astimezone()  # the stamp is the local clock's minute
+        a = t.astimezone(utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        b = (t + datetime.timedelta(seconds=59)).astimezone(utc).strftime("%Y-%m-%dT%H:%M:%S.999Z")
+        if b < lo or a > hi:
+            continue
+        ACTS["used"].add(name)
+        with open(os.path.join(d, name), encoding="utf-8") as f:
+            text = f.read().strip("\n")
+        k = max((i for i, x in enumerate(out) if x[1] and x[1] <= b), default=-1) + 1
+        out[k:k] = [("event", a, "an act was written at this time; its command's result is not in this transcript (the app "
+                                 "dropped it), and its text, next, is from the file the act script saved"),
+                    ("act", a, text)]
+    return out
+
+
+def write_part(pj, st, items, part, title, replace=None):
+    """Record one part. replace: an existing record's entry in the state, written again in place (rerecord)."""
+    items = place_saved_acts(items)
     # labels: T# for user/other messages, R# for messages to the user, A# for written acts (numbered within the record)
     labels, nt, nr, na = [], 0, 0, 0
     for k, _, _ in items:
@@ -774,12 +882,14 @@ def write_part(pj, st, items, part, title):
             labels.append(None)
     summary = next((p for k, _, p in items if k == "summary"), None)
     ctx = []
-    segment = st.get("segment")
+    segment = replace["segment"] if replace else st.get("segment")
     recs = st.get("records", [])
-    prev_same = [r for r in recs if r.get("segment") == segment]
+    before = (sorted((r for r in recs if r.get("kind") != "log" and r["start"] < replace["start"]),
+                     key=lambda r: r["start"]) if replace else recs)
+    prev_same = [r for r in before if r.get("segment") == segment]
     if summary or not prev_same:
-        if recs:
-            ctx.append((f"the previous record ({recs[-1]['file']})", read_text(pj, recs[-1]["file"])))
+        if before:
+            ctx.append((f"the previous record ({before[-1]['file']})", read_text(pj, before[-1]["file"])))
         if summary:
             ctx.append(("the session's own compaction summary, at the start of this part (written by the working model)", summary))
     else:
@@ -799,17 +909,22 @@ def write_part(pj, st, items, part, title):
     n_img = sum(1 for k, _, p in raw_items if k == "result" for x in p["parts"] if isinstance(x, dict) and x.get("type") == "image")
     info = (f"{title or 'session'}: {local(ts0)} to {local(ts1)}, about {tok // 1000}k tokens, "
             f"{sum(1 for k, _, _ in raw_items if k in ('user', 'other'))} user message(s), "
-            f"{sum(1 for k, _, _ in raw_items if k == 'reply')} message(s) to the user, "
+            f"{sum(1 for k, _, _ in raw_items if k == 'reply')} report(s) to the user, "
+            f"{sum(1 for k, _, _ in raw_items if k == 'progress')} progress note(s), "
+            f"{sum(1 for k, _, _ in raw_items if k == 'act')} act(s), "
             f"{sum(1 for k, _, _ in raw_items if k == 'call')} tool call(s), {n_img} image(s)")
     raw_items = drop_own_reads(raw_items)
     # the summarizer's own words, beside the verbatim texts: in proportion to what this part holds (own reads dropped)
     budget = max(60, int(sum(est(x) for x in raw_items) * pj.cfg["words_per_1k"] / 1000))
     seen = st.setdefault("seen", {})
     fresh = {}
-    blocks = build_content(raw_items, raw_labels, ctx, info, seen, fresh, budget)
-    name = "sessions/" + local(ts0, "%Y-%m-%d_%H%M") + ".md"
+    me = f"{pj.cfg['records_dir']}/{replace['file']}" if replace else None
+    # written again in place: only what the records before this one hold counts as already recorded
+    seen_use = {h: f for h, f in seen.items() if f < me} if replace else seen
+    blocks = build_content(raw_items, raw_labels, ctx, info, seen_use, fresh, budget)
+    name = replace["file"] if replace else "sessions/" + local(ts0, "%Y-%m-%d_%H%M") + ".md"
     k = 2
-    known = {r["file"] for r in recs}
+    known = set() if replace else {r["file"] for r in recs}
     while name in known:
         name = "sessions/" + local(ts0, "%Y-%m-%d_%H%M") + f"-{k}.md"
         k += 1
@@ -822,8 +937,9 @@ def write_part(pj, st, items, part, title):
             f.write(txt)
         print(f"DRY {name}: {info}; context {len(ctx)} block(s); input text {len(txt) // 1000}k chars, "
               f"{sum(1 for b in blocks if b['type'] == 'image')} images")
-        recs.append({"file": name, "segment": segment, "start": ts0, "end": ts1, "tokens_in": tok, "chars": 0, "first_user": ""})
-        seen.update({h: name for h in fresh})
+        if not replace:
+            recs.append({"file": name, "segment": segment, "start": ts0, "end": ts1, "tokens_in": tok, "chars": 0, "first_user": ""})
+            seen.update({h: name for h in fresh})
         return
     out = summarize(pj, blocks, name)
     own = len(re.sub(r"\{\{[TRA]\d+\}\}", " ", out).split())
@@ -831,19 +947,96 @@ def write_part(pj, st, items, part, title):
     header = (f"# Chronicle · {local(ts0)} → {local(ts1, '%H:%M') if local(ts0)[:10] == local(ts1)[:10] else local(ts1)}\n"
               f"- {info}.\n"
               f"- Entries {part[0][0]} … {part[-1][0]}. Written by {pj.cfg['model']} ({pj.cfg['effort']}) at {now_iso()}: "
-              f"{own} words of its own (budget {budget}); user messages, messages to the user and acts are verbatim, "
-              f"inserted by the program.\n")
-    text = assemble(out, raw_items, raw_labels, header)
+              f"{own} words of its own (budget {budget}); user messages, reports to the user and acts are verbatim, "
+              f"inserted by the program; progress notes are not kept.\n")
+    text, rtitle = assemble(out, raw_items, raw_labels, header)
+    if "## Carry forward" not in text:
+        pj.log(f"{name}: the summarizer wrote no '## Carry forward' section")
     path = os.path.join(pj.rec_dir, name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     first_user = next((p if isinstance(p, str) else p.get("text", "") for k, _, p in raw_items if k == "user"), "")
-    recs.append({"file": name, "segment": segment, "start": ts0, "end": ts1, "tokens_in": tok,
-                 "chars": len(text), "first_user": first_user.strip().replace("\n", " ")[:120]})
+    new = {"file": name, "segment": segment, "start": ts0, "end": ts1, "tokens_in": tok, "chars": len(text),
+           "first_user": first_user.strip().replace("\n", " ")[:120], "title": rtitle}
+    if replace:
+        replace.update(new)
+    else:
+        recs.append(new)
     st["records"] = recs
     seen.update({h: f"{pj.cfg['records_dir']}/{name}" for h in fresh})
     pj.save(st)
+
+
+def rerecord(root, tdir, only=None):
+    """Write existing transcript records again, in place, from the same transcript entries: after a change to the
+    recorder or its prompt. Each record keeps its file name and its entry range (the header's "Entries A … B"); the
+    transcript is the newest file in tdir that holds both. A record that fails stays as it was and the run stops."""
+    pj = Project(root)
+    if not take_lock(pj, 7200):
+        print("chronicle: the recorder holds the lock; try again later")
+        return 1
+    try:
+        set_project(pj)
+        st = pj.load()
+        todo = [r for r in sorted(st.get("records", []), key=lambda r: r["start"]) if r.get("kind") != "log"
+                and (not only or r["file"] in only or os.path.basename(r["file"]) in only)]
+        files = sorted(glob.glob(os.path.join(tdir, "*.jsonl")), key=os.path.getmtime, reverse=True)
+        ends = {}
+        for r in todo:
+            m = re.search(r"Entries (\S+) … (\S+)\. Written by", read_text(pj, r["file"]))
+            if not m:
+                raise RuntimeError(f"{r['file']}: no entry range in its header")
+            ends[r["file"]] = (m.group(1), m.group(2))
+        want = {u for ab in ends.values() for u in ab}
+        holds, idxs = {}, {}
+        for f in files:  # a cheap look at each file's bytes, once, before any is indexed
+            with open(f, "rb") as fh:
+                data = fh.read()
+            holds[f] = {u for u in want if u.encode() in data}
+            del data
+        for r in todo:
+            old = read_text(pj, r["file"])
+            a, b = ends[r["file"]]
+            src = None
+            for f in files:
+                if a not in holds[f] or b not in holds[f]:
+                    continue
+                if f not in idxs:
+                    idx, order, title = index_file(f)
+                    idxs[f] = (idx, order, title, main_chain(idx, order))
+                idx, order, title, chain = idxs[f]
+                if a in idx and b in idx and a in set(chain):
+                    src = f
+                    break
+            if not src:
+                raise RuntimeError(f"{r['file']}: no transcript in {tdir} holds its entries {a} … {b}")
+            idx, order, title, chain = idxs[src]
+            fpos = {u: i for i, u in enumerate(order)}
+            on = set(chain)
+            side = {u for u in order if u not in on and idx[u][2] == "user" and idx[u][3] in on}
+            calls, items = {}, []
+            for u in sorted((u for u in on | side if fpos[a] <= fpos[u] <= fpos[b]), key=fpos.get):
+                e = read_entry(src, idx[u][0], idx[u][1])
+                if u in side:
+                    c = (e.get("message") or {}).get("content")
+                    if not (isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c)):
+                        continue
+                items += items_of(e, calls)
+            was = re.search(r"(\d+) user message\(s\).*?(\d+) tool call\(s\), (\d+) image\(s\)", old)
+            n_now = (sum(1 for k, _, _ in items if k in ("user", "other")), sum(1 for k, _, _ in items if k == "call"),
+                     sum(1 for k, _, p in items if k == "result" for x in p["parts"]
+                         if isinstance(x, dict) and x.get("type") == "image"))
+            if was and tuple(int(x) for x in was.groups()) != n_now:
+                raise RuntimeError(f"{r['file']}: the entries found ({n_now[0]} user messages, {n_now[1]} tool calls, "
+                                   f"{n_now[2]} images) are not the ones it was written from ({', '.join(was.groups())})")
+            print(f"rerecord {r['file']} from {os.path.basename(src)}", flush=True)
+            write_part(pj, st, items, [(a,), (b,)], title, replace=r)
+            pj.save(st)
+        rebuild(pj)
+        return 0
+    finally:
+        drop_lock(pj)
 
 
 OWN = re.compile(r"(runs|docs)[\\/]+chronicle([\\/]|$)", re.I)
@@ -903,10 +1096,16 @@ def condensed(text):
         out.append("Carried forward:")
         out.append(m.group(1).strip())
     if not out and text.startswith("# Chronicle (from the lab log)"):
-        # a record copied from the lab log has no [T#] blocks or carried list: its entry headings stand for it
-        out = ["Entries (headings; the full text is in the record):"] + ["- " + l[3:] for l in text.split("\n")
-                                                                         if l.startswith("## ")]
+        # a record copied from the lab log has no [T#] blocks or carried list: its entry headings stand for it, less
+        # the wakings and the rereads (bookkeeping: what they read is in the pages)
+        heads = [l[3:] for l in text.split("\n") if l.startswith("## ")]
+        keep = [h for h in heads if not LOG_ROUTINE.match(h)]
+        left = f"; {len(heads) - len(keep)} waking and reread entries not listed" if len(keep) < len(heads) else ""
+        out = [f"Entries (headings; the full text is in the record{left}):"] + ["- " + h for h in keep]
     return "\n".join(out).strip()
+
+
+LOG_ROUTINE = re.compile(r"\d{4}-\d\d-\d\d(?:, \d\d?:\d\d)?:? (?:A \(|E: (?:the )?reread\b)")
 
 
 def rebuild(pj):
@@ -921,7 +1120,7 @@ def rebuild(pj):
     texts = {r["file"]: read_text(pj, r["file"]) for r in cand}
     tok = lambda s: int(len(s) / NOW_CHARS_PER_TOKEN)
     index = [f"- {local(r['start'])} → {local(r['end'], '%H:%M')} · {rel}/{r['file']} · "
-             f"{r.get('first_user') or '(continuing work)'}" for r in recs]
+             f"{r.get('title') or r.get('first_user') or '(continuing work)'}" for r in recs]
     budget = cfg["budget_tokens"] - tok("\n".join(index)) - 400  # the index and the header count too
     if sum(tok(texts[r["file"]]) for r in cand) <= budget:
         full, cond = list(cand), []
@@ -942,13 +1141,15 @@ def rebuild(pj):
             used += tok(c)
     out = ["# Session chronicle (generated by tools/chronicle; do not edit)", "",
            "These are records of this session's own transcript, written part by part by a separate model (Opus 5.5) "
-           "from the complete raw transcript. User messages, the assistant's messages to the user and written acts are "
-           "verbatim; between them, short notes on what was done, found and decided (records in an earlier format are "
-           "longer: they list every event). Oldest first; the last record ends where the most "
+           "from the complete raw transcript. User messages, the assistant's reports to the user (what it said when it "
+           "stopped; its one-line progress notes on the way to a tool call are not kept) and written acts are "
+           "verbatim; between them, short notes on what was done, found and decided, each group opened by its clock "
+           "time; a record ends with Carry forward: what it added that must stay known, and where the work stood at "
+           "its end. Oldest first; the last record ends where the most "
            "recent recorded part ended. They are the session's memory across compactions: read them as what this "
            "session itself did and was told. Any record's full text is in " + rel + "/ (index at the end).", ""]
     if cond:
-        out.append("## Earlier parts: the user's messages verbatim and what was carried forward")
+        out.append("## Earlier parts: the user's messages and the acts verbatim, and what each part carried forward")
         for r, c in cond:
             out += ["", f"### {local(r['start'])} → {local(r['end'])} ({rel}/{r['file']})", "", c]
         out.append("")
@@ -1271,6 +1472,16 @@ def main():
             OVERRIDE["effort"] = a[a.index("--effort") + 1]
         frm = a[a.index("--from") + 1] if "--from" in a else None
         return record(a[1], final, n, proj, frm)
+    if a[0] == "rerecord":
+        if "--effort" in a:
+            OVERRIDE["effort"] = a[a.index("--effort") + 1]
+        only = []
+        if "--only" in a:
+            for x in a[a.index("--only") + 1:]:
+                if x.startswith("--"):
+                    break
+                only.append(x.replace("\\", "/"))
+        return rerecord(find_root(a[1]) or a[1], a[2], only)
     if a[0] == "import-log":
         return import_log(find_root(a[1]) or a[1], a[2], "--dry" in a)
     if a[0] == "rebuild":

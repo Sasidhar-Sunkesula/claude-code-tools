@@ -23,12 +23,27 @@ the session wakes with those records, not just the summary.
    already recorded is sent as a pointer to the record that holds it; on a waking re-read of unchanged docs, that removes
    most of the pages. Continuity context goes in as well: the previous records of the same segment, or the previous
    record plus the compaction summary at a segment's start.
-3. **The record** (`docs/chronicle/sessions/<date>_<time>.md`) is a short timeline. User messages, the assistant's
-   messages to the user and written acts are inserted **verbatim by the program** at the model's `{{T#}}` / `{{R#}}` /
-   `{{A#}}` placeholders, so they can't be paraphrased. Between them, the model writes short notes only for what those
-   texts don't already say: results it didn't report, files changed, decisions and reasons, dead ends, errors, jobs
-   still running. Its own text has a target, not a limit, of `words_per_1k` words per 1k transcript tokens (default 5:
-   about 5k words, or 7k tokens, per 1M), and the log and the record's header show what it used. With the verbatim
+3. **The record** (`docs/chronicle/sessions/<date>_<time>.md`) has a title, a timeline and a carry-forward list.
+   - **Verbatim, by the program.** User messages, the assistant's reports to the user and written acts are inserted at
+     the model's `{{T#}}` / `{{R#}}` / `{{A#}}` placeholders, so they can't be paraphrased.
+   - **A report, not a progress note.** A report is what the assistant said when it stopped (its message did not end
+     in a tool call), or anything it said at length (`progress_chars`, default 600). A short text said on the way to a
+     tool call ("Now applying the draft") is a progress note: it goes to the summarizer as raw material and is not
+     kept. Measured on one session's ten days: 429 such notes, all under 300 characters, against 58 reports; kept
+     verbatim they were 90% of the "messages to the user" and a fifth of the record, and each restated what the note
+     beneath it said. The app's own lines in the assistant's place (a usage limit, "Prompt is too long") are events.
+   - **Notes.** Between the verbatim texts the model writes short notes only for what those texts don't already say:
+     results not reported, files changed and where a result was written (file and line), decisions and reasons, dead
+     ends, errors, jobs still running, every item of a list the session will act on. Each group of notes opens with
+     its clock time, since a stretch between two reports can run for hours.
+   - **Carry forward.** The record ends with what the part added that must stay known (decisions with reasons,
+     results, dead ends, standing instructions, mistakes) and where the work stood at its end (the step in progress,
+     what was to come next, what the user asked that was not done). This is what remains of the model's text when the
+     record grows old (see `now.md`).
+   - **Title.** One line naming the part's work; it heads the record and is its line in the index.
+
+   The model's own text has a target, not a limit, of `words_per_1k` words per 1k transcript tokens (default 6:
+   about 6k words, or 8k tokens, per 1M), and the log and the record's header show what it used. With the verbatim
    texts, a 1M stretch comes to roughly 15–20k tokens. A part with nothing to record (only `/compact` commands, the app's
    "No response requested." and harness events) gets no record and no summarizer call. A record whose placeholders are missing, repeated, unknown or out of order is
    rejected, never repaired.
@@ -45,13 +60,15 @@ the session wakes with those records, not just the summary.
    The desktop app runs a continued chat under a new session id and writes its transcript only after the hooks run;
    the hook then reads the transcript the Claude Code process was started to resume (`--resume ID`). The recorder
    resumes after its last recorded entry, or after the latest of its last 200 recorded entries still on the line (the
-   app drops some of its own notices when it moves a chat to a new file). Its subprocesses start hidden, so no
-   console windows open.
+   app drops a few entries when it moves a chat to a new file: its own notices, and at times the last tool call or
+   the last user message of the old file; what the new file's line does not hold is not recorded). Its subprocesses
+   start hidden, so no console windows open.
 5. **`now.md`** is rebuilt after every record, within `budget_tokens` real tokens (counted at 2.85 characters per
    token, measured against the API), with no time window:
    - if every record fits, all of them load in full;
    - otherwise the most recent load in full (up to `full_tokens`), older ones as their user messages and acts
-     (verbatim; a lab-log record as its entry headings), newest first, until the budget is spent;
+     (verbatim) and their Carry forward (a lab-log record as its entry headings, less the wakings and rereads),
+     newest first, until the budget is spent;
    - an index of every record, which counts toward the budget.
    It reaches the session in one of two ways:
    - `inject: "import"`: the project's CLAUDE.md has `@docs/chronicle/now.md`. It is re-read on every compaction and
@@ -63,10 +80,28 @@ the session wakes with those records, not just the summary.
 ## Written acts, verbatim
 
 A project can have its session write short acts: a decision, a prediction before a run, a result after it. In mind
-these are written through `bench/act.sh`, which prints the act whole between `ACT` and `END ACT`. The recorder takes
-that printout out of the tool result and labels it `[A#]`. The summarizer places `{{A#}}` where the act happened, and
-the program inserts the text verbatim, exactly as it does user messages. So acts need no files of their own. In
-`now.md`, an older record's condensed form keeps its acts along with the user's messages.
+these are written through `bench/act.sh`, which saves the act whole to `acts_dir` (default `<state_dir>/acts/`, as
+`YYYY-MM-DD_HHMM_L.md`, named by the act's stamp) and prints it between `ACT <stamp> <letter>` and `END ACT`. The
+recorder labels it `[A#]`, the summarizer places `{{A#}}` where the act happened, and the program inserts the text
+verbatim, exactly as it does user messages. In `now.md`, an older record's condensed form keeps its acts along with
+the user's messages.
+
+The saved file is the source, not the printout: a session cuts the printout for its own screen
+(`bash bench/act.sh C 2>&1 | tail -3`), and in mind 20 of the first 21 acts reached the records as a first line or
+not at all for that reason. The recorder finds an act three ways, in this order:
+- the result of an act command shows the act's first line: the file of that stamp;
+- it shows only `END ACT`: the unused file stamped nearest the result's own time (within two minutes);
+- no result placed it (the app dropped the command's entries when it moved the chat to a new transcript file): any
+  saved act stamped inside the part is put in at its stamp, with a note.
+Where no file was saved, a printout whole between the two marker lines is used, as before.
+
+## Writing records again
+
+`chronicle.py rerecord PROJECT_DIR TRANSCRIPTS_DIR [--only FILE ...]` writes existing transcript records again, in
+place, after a change to the recorder or its prompt. Each record keeps its file name and its entry range (its header's
+`Entries A … B`); the transcript is the newest file in TRANSCRIPTS_DIR that holds both, and the run stops if the
+entries found do not match the record's own counts of user messages, tool calls and images. A record that fails
+stays as it was. It holds the recorder's lock, so a compaction waits for it: run long batches in halves.
 
 ## Scope of each record
 
