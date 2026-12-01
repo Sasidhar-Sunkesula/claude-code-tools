@@ -13,7 +13,7 @@ can read large docs, logs and code at a fraction of the cost, while keeping exac
 | 113-line Python script | 3.6k tokens | 1.3k | 64% |
 | 35 KB Markdown report | ~12.5k tokens | 6.2k | ~50% |
 
-It is a single dependency-free Rust binary (its own glyph atlas and PNG encoder): about 35 ms a page; the first 8 pages
+It is a single dependency-free Rust binary (its own glyph atlas and PNG encoder): 30 to 90 ms a page (dense prose is the slow end); the first 8 pages
 of a 23 MB, 300k-line log in 0.33 s. No cache, no server: every call renders fresh.
 
 ## Usage
@@ -129,8 +129,11 @@ it; missing fallbacks are skipped (their characters render as `?`).
 - `build_atlas.py` renders each character once into a coverage bitmap, aligned to its face's baseline, and stores them
   deduplicated with their advances (`TXA3` format, described in the script).
 - `src/main.rs` reads the file, lays out rows (greedy word wrap by pixel width; `¶N` markers glued to their first word),
-  composites glyphs into an 8-bit grayscale page, and writes PNGs with its own zlib encoder (fixed-Huffman deflate with
-  run and row-repeat matches, ~1.2 MB a full page).
+  composites glyphs into a grayscale page, and writes 4-bit (16 gray levels) PNGs with its own zlib encoder (hash-chain
+  LZ77 with lazy matching, one dynamic-Huffman block; a dense full page is under 300 KB).
+- Page size is kept small on purpose. Claude Code re-encodes an image over about 500 KB as a lossy JPEG, and once the
+  images in a conversation pass its request cap (about 50 MB in base64) it replaces the oldest with a
+  `[media removed: request limit ...]` note. At under 300 KB a page arrives as written, and about 130 dense pages fit.
 
 ## Using it from Claude Code
 

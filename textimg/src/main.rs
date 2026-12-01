@@ -328,7 +328,9 @@ fn draw(faces: &[Face; 2], rows: &[Row], lh: usize, h: usize) -> Vec<u8> {
     buf
 }
 
-// ---------- PNG writer: 8-bit gray, filter none, zlib with fixed-Huffman deflate and run/row-repeat matches ----------
+// ---------- PNG writer: 4-bit gray (16 levels), filter none, zlib deflate (hash-chain LZ77, one dynamic-Huffman block) ----------
+// Page bytes matter: Claude Code re-encodes an image over about 500 KB as a lossy JPEG, and drops the oldest images of a
+// conversation once their total passes its request cap.
 struct Bits { out: Vec<u8>, acc: u64, n: u32 }
 impl Bits {
     fn put(&mut self, v: u32, len: u32) { self.acc |= (v as u64) << self.n; self.n += len; while self.n >= 8 { self.out.push(self.acc as u8); self.acc >>= 8; self.n -= 8; } }
@@ -339,31 +341,136 @@ const LBASE: [u32; 29] = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,6
 const LEXT: [u32; 29] = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
 const DBASE: [u32; 30] = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
 const DEXT: [u32; 30] = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
-fn lit(b: &mut Bits, v: u32) {
-    if v <= 143 { b.huff(0x30 + v, 8) } else if v <= 255 { b.huff(0x190 + v - 144, 9) } else if v <= 279 { b.huff(v - 256, 7) } else { b.huff(0xC0 + v - 280, 8) }
+const WIN: usize = 32768;
+const HASH_BITS: u32 = 15;
+const CHAIN: usize = 48;       // candidates tried per position
+const LAZY: usize = 32;        // a match shorter than this waits one byte for a longer one
+const MATCH: u32 = 1 << 31;    // token: a literal byte, or MATCH | length << 16 | distance
+const NONE: u32 = u32::MAX;
+
+struct Lz<'a> { d: &'a [u8], head: Vec<u32>, prev: Vec<u32>, stride: usize }
+impl Lz<'_> {
+    fn hash(&self, i: usize) -> usize { (u32::from_le_bytes([self.d[i], self.d[i + 1], self.d[i + 2], 0]).wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize }
+    fn insert(&mut self, i: usize) {
+        if i + 2 < self.d.len() { let h = self.hash(i); self.prev[i & (WIN - 1)] = self.head[h]; self.head[h] = i as u32; }
+    }
+    fn len_at(&self, i: usize, p: usize, max: usize) -> usize { let mut l = 0; while l < max && self.d[i + l] == self.d[p + l] { l += 1; } l }
+    /// Longest match for position i as (length, distance); a length of 0 means none.
+    fn find(&self, i: usize) -> (usize, usize) {
+        let d = self.d;
+        let max = (d.len() - i).min(258);
+        if max < 3 { return (0, 0); }
+        let (mut best, mut dist) = (2usize, 0usize);
+        if i >= self.stride { let l = self.len_at(i, i - self.stride, max); if l > best { best = l; dist = self.stride; } }  // the row above
+        let mut p = self.head[self.hash(i)];
+        let mut tries = CHAIN;
+        while best < max && p != NONE && tries > 0 {
+            let q = p as usize;
+            if i - q > WIN { break; }
+            if d[q + best] == d[i + best] { let l = self.len_at(i, q, max); if l > best { best = l; dist = i - q; } }
+            let next = self.prev[q & (WIN - 1)];
+            if next != NONE && next >= p { break; }  // an overwritten slot: the chain has left the window
+            p = next; tries -= 1;
+        }
+        if best >= 3 { (best, dist) } else { (0, 0) }
+    }
+}
+fn lz77(d: &[u8], stride: usize) -> Vec<u32> {
+    let mut z = Lz { d, head: vec![NONE; 1 << HASH_BITS], prev: vec![NONE; WIN], stride };
+    let mut toks = Vec::with_capacity(d.len() / 4);
+    let (mut i, mut held) = (0usize, None);
+    while i < d.len() {
+        let (l, dist) = held.take().unwrap_or_else(|| z.find(i));
+        z.insert(i);
+        if l >= 3 && l < LAZY && i + 1 < d.len() {
+            let next = z.find(i + 1);
+            if next.0 > l { toks.push(d[i] as u32); i += 1; held = Some(next); continue; }
+        }
+        if l >= 3 { toks.push(MATCH | (l as u32) << 16 | dist as u32); for k in 1..l { z.insert(i + k); } i += l; }
+        else { toks.push(d[i] as u32); i += 1; }
+    }
+    toks
+}
+/// Huffman code lengths for the symbols with a non-zero count, none longer than `limit`.
+fn code_lengths(freq: &[u32], limit: usize) -> Vec<u8> {
+    let mut len = vec![0u8; freq.len()];
+    let mut syms: Vec<usize> = (0..freq.len()).filter(|&s| freq[s] > 0).collect();
+    let m = syms.len();
+    if m < 2 { for &s in &syms { len[s] = 1; } return len; }
+    syms.sort_by_key(|&s| (freq[s], s));
+    // leaves 0..m in rising weight, then the merged nodes, which also come out in rising weight
+    let mut w: Vec<u64> = syms.iter().map(|&s| freq[s] as u64).collect();
+    let mut parent = vec![0usize; 2 * m - 1];
+    let (mut leaf, mut node) = (0usize, m);
+    for k in m..2 * m - 1 {
+        let mut sum = 0;
+        for _ in 0..2 {
+            let x = if leaf < m && (node >= k || w[leaf] <= w[node]) { leaf += 1; leaf - 1 } else { node += 1; node - 1 };
+            parent[x] = k; sum += w[x];
+        }
+        w.push(sum);
+    }
+    let mut depth = vec![0usize; 2 * m - 1];
+    for k in (0..2 * m - 2).rev() { depth[k] = depth[parent[k]] + 1; }
+    let mut num = vec![0u32; limit + 1];
+    for &dp in &depth[..m] { num[dp.min(limit)] += 1; }
+    // lengths cut to the limit overfill the code space: lengthen the deepest shorter codes until it fits again
+    let mut total: u64 = (1..=limit).map(|i| (num[i] as u64) << (limit - i)).sum();
+    while total != 1u64 << limit {
+        num[limit] -= 1;
+        for i in (1..limit).rev() { if num[i] > 0 { num[i] -= 1; num[i + 1] += 2; break; } }
+        total -= 1;
+    }
+    let mut j = m;
+    for i in 1..=limit { for _ in 0..num[i] { j -= 1; len[syms[j]] = i as u8; } }
+    len
+}
+fn codes(len: &[u8]) -> Vec<u32> {
+    let mut count = [0u32; 16];
+    for &l in len { count[l as usize] += 1; }
+    count[0] = 0;
+    let (mut next, mut c) = ([0u32; 16], 0u32);
+    for b in 1..16 { c = (c + count[b - 1]) << 1; next[b] = c; }
+    len.iter().map(|&l| if l == 0 { 0 } else { next[l as usize] += 1; next[l as usize] - 1 }).collect()
+}
+fn at_least_two(freq: &mut [u32]) {
+    let mut used = freq.iter().filter(|&&f| f > 0).count();
+    for f in freq.iter_mut() { if used >= 2 { break; } if *f == 0 { *f = 1; used += 1; } }
 }
 fn deflate(data: &[u8], stride: usize) -> Vec<u8> {
-    let mut b = Bits { out: Vec::with_capacity(data.len() / 8), acc: 0, n: 0 };
-    b.put(1, 1); b.put(1, 2); // final block, fixed Huffman
-    let mut i = 0;
-    while i < data.len() {
-        let mut best = 0; let mut dist = 0;
-        for &d in &[1usize, stride] {
-            if i >= d {
-                let mut l = 0;
-                while l < 258 && i + l < data.len() && data[i + l] == data[i + l - d] { l += 1; }
-                if l > best { best = l; dist = d; }
-            }
-        }
-        if best >= 3 {
-            let li = LBASE.iter().rposition(|&x| x as usize <= best).unwrap();
-            lit(&mut b, 257 + li as u32); b.put(best as u32 - LBASE[li], LEXT[li]);
-            let di = DBASE.iter().rposition(|&x| x as usize <= dist).unwrap();
-            b.huff(di as u32, 5); b.put(dist as u32 - DBASE[di], DEXT[di]);
-            i += best;
-        } else { lit(&mut b, data[i] as u32); i += 1; }
+    let toks = lz77(data, stride);
+    let lsym = |l: u32| LBASE.iter().rposition(|&x| x <= l).unwrap();
+    let dsym = |d: u32| DBASE.iter().rposition(|&x| x <= d).unwrap();
+    let (mut lf, mut df) = (vec![0u32; 286], vec![0u32; 30]);
+    lf[256] = 1;
+    for &t in &toks { if t & MATCH == 0 { lf[t as usize] += 1; } else { lf[257 + lsym(t >> 16 & 0x1FF)] += 1; df[dsym(t & 0xFFFF)] += 1; } }
+    at_least_two(&mut lf); at_least_two(&mut df);
+    let (ll, dl) = (code_lengths(&lf, 15), code_lengths(&df, 15));
+    let (lc, dc) = (codes(&ll), codes(&dl));
+    let hlit = ll.iter().rposition(|&l| l > 0).unwrap() + 1;
+    let hdist = dl.iter().rposition(|&l| l > 0).unwrap() + 1;
+    // the code lengths themselves go out plainly (no repeat codes): a page is one block, so this is a few hundred bytes
+    let lens: Vec<u8> = ll[..hlit].iter().chain(dl[..hdist].iter()).copied().collect();
+    let mut cf = vec![0u32; 19];
+    for &l in &lens { cf[l as usize] += 1; }
+    at_least_two(&mut cf);
+    let cl = code_lengths(&cf, 7);
+    let cc = codes(&cl);
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let hclen = (ORDER.iter().rposition(|&s| cl[s] > 0).unwrap() + 1).max(4);
+    let mut b = Bits { out: Vec::with_capacity(data.len() / 6), acc: 0, n: 0 };
+    b.put(1, 1); b.put(2, 2); // final block, dynamic Huffman
+    b.put(hlit as u32 - 257, 5); b.put(hdist as u32 - 1, 5); b.put(hclen as u32 - 4, 4);
+    for &s in &ORDER[..hclen] { b.put(cl[s] as u32, 3); }
+    for &l in &lens { b.huff(cc[l as usize], cl[l as usize] as u32); }
+    for &t in &toks {
+        if t & MATCH == 0 { b.huff(lc[t as usize], ll[t as usize] as u32); continue; }
+        let (l, d) = (t >> 16 & 0x1FF, t & 0xFFFF);
+        let (li, di) = (lsym(l), dsym(d));
+        b.huff(lc[257 + li], ll[257 + li] as u32); b.put(l - LBASE[li], LEXT[li]);
+        b.huff(dc[di], dl[di] as u32); b.put(d - DBASE[di], DEXT[di]);
     }
-    lit(&mut b, 256); b.flush();
+    b.huff(lc[256], ll[256] as u32); b.flush();
     b.out
 }
 fn crc_table() -> [u32; 256] { let mut t = [0u32; 256]; for n in 0..256 { let mut c = n as u32; for _ in 0..8 { c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 }; } t[n] = c; } t }
@@ -374,14 +481,17 @@ fn chunk(out: &mut Vec<u8>, ty: &[u8], data: &[u8], t: &[u32; 256]) {
     out.extend_from_slice(ty); out.extend_from_slice(data); out.extend_from_slice(&(c ^ 0xFFFFFFFF).to_be_bytes());
 }
 fn png(buf: &[u8], h: usize) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((W + 1) * h);
-    for y in 0..h { raw.push(0); raw.extend_from_slice(&buf[y * W..(y + 1) * W]); }
+    // two pixels a byte, each rounded to the nearest of 16 gray levels
+    let stride = W / 2 + 1;
+    let mut raw = Vec::with_capacity(stride * h);
+    let q = |v: u8| ((v as u16 * 15 + 127) / 255) as u8;
+    for y in 0..h { raw.push(0); for p in buf[y * W..(y + 1) * W].chunks_exact(2) { raw.push(q(p[0]) << 4 | q(p[1])); } }
     let (mut a, mut bsum) = (1u32, 0u32);
     for &x in &raw { a = (a + x as u32) % 65521; bsum = (bsum + a) % 65521; }
-    let mut z = vec![0x78, 0x01]; z.extend(deflate(&raw, W + 1)); z.extend_from_slice(&((bsum << 16) | a).to_be_bytes());
+    let mut z = vec![0x78, 0x01]; z.extend(deflate(&raw, stride)); z.extend_from_slice(&((bsum << 16) | a).to_be_bytes());
     let t = crc_table();
     let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    let mut ih = Vec::new(); ih.extend_from_slice(&(W as u32).to_be_bytes()); ih.extend_from_slice(&(h as u32).to_be_bytes()); ih.extend_from_slice(&[8, 0, 0, 0, 0]);
+    let mut ih = Vec::new(); ih.extend_from_slice(&(W as u32).to_be_bytes()); ih.extend_from_slice(&(h as u32).to_be_bytes()); ih.extend_from_slice(&[4, 0, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ih, &t); chunk(&mut out, b"IDAT", &z, &t); chunk(&mut out, b"IEND", &[], &t);
     out
 }
